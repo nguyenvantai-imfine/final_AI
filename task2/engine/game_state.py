@@ -16,8 +16,6 @@ from engine.entities import Tank, Base, Wall, Bullet
 
 
 class GameState:
-    """Biểu diễn trạng thái đầy đủ của Tank Battle theo mô hình Zero-Sum Game."""
-
     __slots__ = (
         "rows",
         "cols",
@@ -48,12 +46,11 @@ class GameState:
         self.bases = bases
         self.walls = walls
         self.bullets = bullets
-        self.current_player = current_player  # 1 = MAX, 2 = MIN
+        self.current_player = current_player
         self.turn_count = turn_count
         self.max_turns = max_turns
 
     def clone(self) -> "GameState":
-        """Sao chép nhanh trạng thái (nhanh hơn copy.deepcopy gấp nhiều lần)."""
         return GameState(
             rows=self.rows,
             cols=self.cols,
@@ -65,10 +62,6 @@ class GameState:
             turn_count=self.turn_count,
             max_turns=self.max_turns,
         )
-
-    def get_legal_actions(self, player_id: Optional[int] = None) -> Tuple[Action, ...]:
-        """ACTIONS(s): 6 hành động cố định theo đặc tả."""
-        return ALL_ACTIONS
 
     def in_bounds(self, r: int, c: int) -> bool:
         return 0 <= r < self.rows and 0 <= c < self.cols
@@ -86,8 +79,34 @@ class GameState:
                 return True
         return False
 
+    def get_legal_actions(
+        self, player_id: Optional[int] = None, prune_redundant: bool = True
+    ) -> Tuple[Action, ...]:
+        """
+        ACTIONS(s): Đủ 6 hành động theo đề bài.
+        Nếu prune_redundant=True: lược bỏ các nước di chuyển vào vật cản khi xe tăng
+        đã quay sẵn về hướng đó (vì kết quả trùng hệt STAY), giúp giảm phình cây tìm kiếm.
+        """
+        if not prune_redundant:
+            return ALL_ACTIONS
+
+        pid = self.current_player if player_id is None else player_id
+        tank = self.tanks[pid]
+        if not tank.is_alive:
+            return (Action.STAY,)
+
+        effective: List[Action] = []
+        for act in ALL_ACTIONS:
+            if act in DIR_VECTORS:
+                dr, dc = DIR_VECTORS[act]
+                nr, nc = tank.row + dr, tank.col + dc
+                # Nếu bị chặn VÀ đã quay sẵn hướng đó -> trùng hệt STAY -> bỏ
+                if self.is_cell_blocked(nr, nc) and tank.direction == (dr, dc):
+                    continue
+            effective.append(act)
+        return tuple(effective)
+
     def apply_action(self, action: Action) -> "GameState":
-        """RESULT(s, a): Thực hiện hành động và cập nhật đạn từng ô một (tối đa 3 ô/chu kỳ)."""
         next_state = self.clone()
         pid = next_state.current_player
         tank = next_state.tanks[pid]
@@ -99,7 +118,6 @@ class GameState:
                 nr, nc = tank.row + dr, tank.col + dc
                 if not next_state.is_cell_blocked(nr, nc):
                     tank.row, tank.col = nr, nc
-                    # Kiểm tra nếu xe tăng tự di chuyển vào viên đạn đối phương đang bay
                     remaining = []
                     for b in next_state.bullets:
                         if b.owner_id != pid and b.row == nr and b.col == nc:
@@ -107,15 +125,10 @@ class GameState:
                         else:
                             remaining.append(b)
                     next_state.bullets = remaining
-
             elif action == Action.FIRE:
-                new_bullet = Bullet(pid, tank.row, tank.col, tank.direction)
-                next_state.bullets.append(new_bullet)
-            # Action.STAY: không thay đổi vị trí & hướng
+                next_state.bullets.append(Bullet(pid, tank.row, tank.col, tank.direction))
 
-        # Cập nhật tất cả đạn của người chơi hiện tại (3 ô/chu kỳ, kiểm tra va chạm từng ô)
         next_state._advance_bullets_for_player(pid)
-
         next_state.current_player = 2 if pid == 1 else 1
         next_state.turn_count += 1
         return next_state
@@ -134,7 +147,6 @@ class GameState:
                     hit = True
                     break
 
-                # 1. Va chạm tường
                 wall = self.walls.get((nr, nc))
                 if wall is not None:
                     wall.take_damage(DAMAGE_PER_HIT)
@@ -143,7 +155,6 @@ class GameState:
                     hit = True
                     break
 
-                # 2. Va chạm căn cứ
                 hit_base = False
                 for base in self.bases.values():
                     if base.is_alive and base.row == nr and base.col == nc:
@@ -154,7 +165,6 @@ class GameState:
                     hit = True
                     break
 
-                # 3. Va chạm xe tăng
                 hit_tank = False
                 for tank in self.tanks.values():
                     if tank.is_alive and tank.row == nr and tank.col == nc:
@@ -165,7 +175,6 @@ class GameState:
                     hit = True
                     break
 
-                # 4. Va chạm đạn đối phương (triệt tiêu lẫn nhau)
                 collided_idx = -1
                 for idx, ob in enumerate(other_bullets):
                     if ob.row == nr and ob.col == nc:
@@ -187,7 +196,6 @@ class GameState:
         return self.tanks[player_id].is_alive and self.bases[player_id].is_alive
 
     def is_terminal(self) -> bool:
-        """TERMINAL-TEST(s): Kết thúc khi 1 Tank hoặc 1 Base bị phá hủy (hoặc hết lượt)."""
         if not self.is_player_operational(1) or not self.is_player_operational(2):
             return True
         return self.turn_count >= self.max_turns
@@ -200,20 +208,22 @@ class GameState:
         if p2_ok and not p1_ok:
             return 2
         if self.is_terminal():
-            return 0  # Hòa
+            return 0
         return None
 
     def utility(self, max_player_id: int = 1) -> float:
-        """UTILITY(s, p): Giá trị kết thúc cho max_player_id (ưu tiên thắng sớm)."""
+        """
+        UTILITY(s, p) thuần Zero-Sum (không phụ thuộc turn_count để tránh sai lệch TT).
+        Việc ưu tiên thắng sớm được xử lý bằng mate-distance normalization trong thuật toán tìm kiếm.
+        """
         winner = self.get_winner()
         if winner == max_player_id:
-            return WIN_UTILITY - self.turn_count
+            return WIN_UTILITY
         if winner == (2 if max_player_id == 1 else 1):
-            return LOSS_UTILITY + self.turn_count
+            return LOSS_UTILITY
         return DRAW_UTILITY
 
     def state_key(self) -> tuple:
-        """Khóa băm bất biến phục vụ Transposition Table."""
         t1, t2 = self.tanks[1], self.tanks[2]
         b1, b2 = self.bases[1], self.bases[2]
         walls_key = tuple(sorted((pos, w.hp) for pos, w in self.walls.items()))
@@ -232,21 +242,18 @@ class GameState:
 
     @staticmethod
     def create_standard_map() -> "GameState":
-        """Bản đồ đối xứng 11x11 chuẩn Battle City (Tank HP=6, Base HP=9, Wall HP=3)."""
         rows, cols = 11, 11
         tanks = {
-            1: Tank(1, 9, 3, (-1, 0), TANK_INITIAL_HP),  # Player 1 (dưới, hướng lên)
-            2: Tank(2, 1, 7, (1, 0), TANK_INITIAL_HP),   # Player 2 (trên, hướng xuống)
+            1: Tank(1, 9, 3, (-1, 0), TANK_INITIAL_HP),
+            2: Tank(2, 1, 7, (1, 0), TANK_INITIAL_HP),
         }
         bases = {
             1: Base(1, 10, 5, BASE_INITIAL_HP),
             2: Base(2, 0, 5, BASE_INITIAL_HP),
         }
         wall_coords = [
-            # Tường bảo vệ Base 1 & Base 2
             (10, 4), (9, 4), (9, 5), (9, 6), (10, 6),
             (0, 4), (1, 4), (1, 5), (1, 6), (0, 6),
-            # Chướng ngại vật trung tâm đối xứng
             (3, 2), (3, 3), (3, 7), (3, 8),
             (5, 1), (5, 4), (5, 5), (5, 6), (5, 9),
             (7, 2), (7, 3), (7, 7), (7, 8),
@@ -256,7 +263,7 @@ class GameState:
 
     @staticmethod
     def create_endgame_scenario() -> "GameState":
-        """Kịch bản tàn cuộc 5x5 (HP thấp) để Pure Minimax & Pure Alpha-Beta hội tụ được tới nút lá."""
+        """Kịch bản 1: Tàn cuộc 5x5 (HP=1, max_turns=6) - Pure Minimax & AB đều hội tụ hoàn toàn."""
         rows, cols = 5, 5
         tanks = {
             1: Tank(1, 3, 1, (-1, 0), hp=1),
@@ -266,6 +273,56 @@ class GameState:
             1: Base(1, 4, 2, hp=1),
             2: Base(2, 0, 2, hp=1),
         }
-        wall_coords = [(2, 2), (2, 1)]
-        walls = {pos: Wall(pos[0], pos[1], hp=1) for pos in wall_coords}
-        return GameState(rows, cols, tanks, bases, walls, [], current_player=1, max_turns=8)
+        walls = {(2, 2): Wall(2, 2, hp=1), (2, 1): Wall(2, 1, hp=1)}
+        return GameState(rows, cols, tanks, bases, walls, [], current_player=1, max_turns=6)
+
+    @staticmethod
+    def create_medium_scenario() -> "GameState":
+        """Kịch bản 2: Trung gian 7x7 (HP vừa) - Thể hiện rõ đường cong bùng nổ chi phí."""
+        rows, cols = 7, 7
+        tanks = {
+            1: Tank(1, 5, 2, (-1, 0), hp=2),
+            2: Tank(2, 1, 4, (1, 0), hp=2),
+        }
+        bases = {
+            1: Base(1, 6, 3, hp=3),
+            2: Base(2, 0, 3, hp=3),
+        }
+        wall_coords = [(5, 3), (1, 3), (3, 2), (3, 3), (3, 4)]
+        walls = {pos: Wall(pos[0], pos[1], hp=2) for pos in wall_coords}
+        return GameState(rows, cols, tanks, bases, walls, [], current_player=1, max_turns=40)
+
+    @staticmethod
+    def create_benchmark_states() -> List[Tuple[str, "GameState"]]:
+        """Tập nhiều trạng thái khởi đầu (Opening, Midgame, Base Siege) để đo trung bình & độ lệch chuẩn."""
+        s1 = GameState.create_standard_map()
+
+        # Trạng thái 2: Midgame giao tranh ở giữa bản đồ
+        s2 = GameState.create_standard_map()
+        s2.tanks[1].row, s2.tanks[1].col, s2.tanks[1].direction, s2.tanks[1].hp = 6, 3, (0, 1), 5
+        s2.tanks[2].row, s2.tanks[2].col, s2.tanks[2].direction, s2.tanks[2].hp = 4, 7, (0, -1), 5
+        s2.walls.pop((5, 4), None)
+        s2.walls.pop((5, 6), None)
+
+        # Trạng thái 3: Công thành bất đối xứng (tường bảo vệ Base đã sứt mẻ)
+        s3 = GameState.create_standard_map()
+        s3.tanks[1].row, s3.tanks[1].col, s3.tanks[1].direction, s3.tanks[1].hp = 3, 5, (-1, 0), 4
+        s3.tanks[2].row, s3.tanks[2].col, s3.tanks[2].direction, s3.tanks[2].hp = 7, 5, (1, 0), 4
+        if (1, 5) in s3.walls:
+            s3.walls[(1, 5)].hp = 1
+        if (9, 5) in s3.walls:
+            s3.walls[(9, 5)].hp = 2
+
+        # Trạng thái 4: Đạn đang bay trực diện
+        s4 = GameState.create_standard_map()
+        s4.tanks[1].row, s4.tanks[1].col, s4.tanks[1].direction = 6, 5, (-1, 0)
+        s4.tanks[2].row, s4.tanks[2].col, s4.tanks[2].direction = 2, 5, (1, 0)
+        s4.walls.pop((5, 5), None)
+        s4.bullets.append(Bullet(2, 4, 5, (1, 0)))
+
+        return [
+            ("Opening (11x11)", s1),
+            ("Midgame Skirmish", s2),
+            ("Base Siege", s3),
+            ("Direct Firefight", s4),
+        ]
